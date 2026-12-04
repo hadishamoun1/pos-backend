@@ -29,8 +29,38 @@ export class ActivityLogService {
     metadata?: Record<string, any>;
     ipAddress?: string;
   }): Promise<ActivityLog> {
+    if (data.metadata?.changes) {
+      try {
+        await this.namePartyIds(data.metadata.changes);
+      } catch {}
+    }
     const entry = this.repo.create(data);
     return this.repo.save(entry);
+  }
+
+  // Diffs store raw ids (customerId 12 → 15). Swap them for "number - name"
+  // so the log reads "Customer: 4111-002 - Ahmad → 4111-009 - Sami".
+  private async namePartyIds(changes: any) {
+    const LOOKUPS: Record<string, string> = {
+      customerId: `SELECT id, CONCAT_WS(' - ', customerAccountNumber, customerName) AS label FROM customers WHERE id IN (?)`,
+      supplierId: `SELECT id, CONCAT_WS(' - ', supplierAccountNumber, supplierName) AS label FROM suppliers WHERE id IN (?)`,
+      accountId: `SELECT id, CONCAT_WS(' - ', accountNumber, accountName) AS label FROM accounts WHERE id IN (?)`,
+    };
+    // flat diff ({field:{from,to}}) or structured ({header:{...}})
+    const diff = changes?.header ?? changes;
+    if (!diff || typeof diff !== 'object') return;
+    for (const [field, sql] of Object.entries(LOOKUPS)) {
+      const d = diff[field];
+      if (!d || typeof d !== 'object' || !('from' in d)) continue;
+      const ids = [d.from, d.to].map(Number).filter((x) => x > 0);
+      if (!ids.length) continue;
+      const rows: any[] = await this.repo.manager.query(sql, [ids]);
+      const label = (v: any) => {
+        const r = rows.find((x) => Number(x.id) === Number(v));
+        return r?.label || v;
+      };
+      diff[field] = { from: label(d.from), to: label(d.to) };
+    }
   }
 
   heartbeat(userId: number, username: string, role: string) {

@@ -168,8 +168,15 @@ export class ActivityLogInterceptor implements NestInterceptor {
               if (items.removed?.length) parts.push(`${items.removed.length} item${items.removed.length > 1 ? 's' : ''} removed`);
               if (items.modified?.length) parts.push(`${items.modified.length} item${items.modified.length > 1 ? 's' : ''} modified`);
             }
+            // Journal Voucher lines
+            const lines = rawChanges.lines as { added?: any[]; removed?: any[]; modified?: any[] } | undefined;
+            if (lines) {
+              if (lines.added?.length) parts.push(`${lines.added.length} line${lines.added.length > 1 ? 's' : ''} added`);
+              if (lines.removed?.length) parts.push(`${lines.removed.length} line${lines.removed.length > 1 ? 's' : ''} removed`);
+              if (lines.modified?.length) parts.push(`${lines.modified.length} line${lines.modified.length > 1 ? 's' : ''} modified`);
+            }
             // fall back to simple header diff (receivables / purchase invoices)
-            if (!parts.length && typeof rawChanges === 'object' && !rawChanges.header && !rawChanges.items) {
+            if (!parts.length && typeof rawChanges === 'object' && !rawChanges.header && !rawChanges.items && !rawChanges.lines) {
               const n = Object.keys(rawChanges).length;
               if (n) parts.push(`${n} field${n > 1 ? 's' : ''} changed`);
             }

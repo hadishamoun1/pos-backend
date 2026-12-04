@@ -18,6 +18,7 @@ import { ReceiptEntry } from '../entities/recievables.entities'; // ✅ adjust p
 import { PurchaseInvoice } from '../entities/Purchase-Invoice/purchase-invoice.entity'; // ✅ adjust path
 import { Supplier } from '../entities/supplier.entity'; // ✅ adjust path
 import { AlternativeCustomer } from '../entities/alternative-customer.entity';
+import { diffJv, snapshotJv } from './jv-change-diff';
 
 
 
@@ -1849,6 +1850,10 @@ async searchBySeq(params?: {
     });
     if (!existing) throw new NotFoundException(`Journal Voucher ${id} not found`);
 
+    // "Before" picture for the activity log (never blocks the save).
+    const manager = this.journalVoucherRepository.manager;
+    const before = await snapshotJv(manager, existing).catch(() => null);
+
     const { date, jvType, details } = data;
 
     if (!jvType || !['S', 'G', 'SR'].includes(jvType)) {
@@ -1971,7 +1976,16 @@ async searchBySeq(params?: {
     existing.totalCrUSDOFR = totals.totalCrUSDOFR;
     existing.totalCrLLOFR = totals.totalCrLLOFR;
 
-    return this.journalVoucherRepository.save(existing);
+    const saved = await this.journalVoucherRepository.save(existing);
+
+    // What changed, for Activity Monitor → Log (picked up by the interceptor).
+    if (before) {
+      try {
+        const _changes = diffJv(before, await snapshotJv(manager, saved));
+        if (_changes) (saved as any)._changes = _changes;
+      } catch {}
+    }
+    return saved;
   }
 
 
