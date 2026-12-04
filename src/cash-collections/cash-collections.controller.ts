@@ -15,6 +15,7 @@ import {
 } from "@nestjs/common";
 import { CashCollectionsService } from "./cash-collections.service";
 import { CashCollectionsGateway } from "./cash-collections.gateway";
+import { ReceivableLockService } from "./receivable-lock.service";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import { PermissionsGuard } from "../auth/permissions.guard";
 import { RequirePerms } from "../auth/permissions.decorator";
@@ -25,6 +26,7 @@ export class CashCollectionsController {
   constructor(
     private readonly service: CashCollectionsService,
     private readonly gateway: CashCollectionsGateway,
+    private readonly receivableLock: ReceivableLockService,
   ) {}
 
   // employees create entries
@@ -116,6 +118,28 @@ export class CashCollectionsController {
   }
 
   // ── Wildcard :id routes (must come after all literal paths) ──────
+
+  // ── "Create Receivable" lock: one tab at a time (see receivable-lock.service.ts).
+  // Declared before ":id" so "receivable-lock" isn't read as an id.
+  @Get("receivable-lock")
+  receivableLockStatus() {
+    return this.receivableLock.status();
+  }
+
+  @Post("receivable-lock/acquire")
+  acquireReceivableLock(@Req() req: any) {
+    return this.receivableLock.acquire({ userId: req.user.userId, username: req.user.username });
+  }
+
+  @Post("receivable-lock/heartbeat")
+  receivableLockHeartbeat(@Body("token") token: string) {
+    return this.receivableLock.heartbeat(String(token || ""));
+  }
+
+  @Post("receivable-lock/release")
+  releaseReceivableLock(@Body("token") token: string) {
+    return this.receivableLock.release(String(token || ""));
+  }
 
   @Get(":id")
   async getOne(@Param("id", ParseIntPipe) id: number, @Req() req: any) {
