@@ -629,7 +629,10 @@ private readonly accountingResolver: AccountingResolverService,
       throw new BadRequestException('This invoice is already linked to a ShipsGo shipment.');
     }
 
-    const reference = invoice.invoiceNumber || invoice.supplierInvoiceNumber || `PI-${invoice.id}`;
+    // ShipsGo requires the reference to be at least 5 characters (422
+    // otherwise), so short invoice numbers like "123" become "PI-123".
+    let reference = String(invoice.invoiceNumber || invoice.supplierInvoiceNumber || invoice.id).trim();
+    if (reference.length < 5) reference = `PI-${reference.padStart(2, "0")}`;
     // Tell ShipsGo which carrier this booking number belongs to when we can
     // resolve one — without it, ShipsGo can only guess from the booking
     // number's format, which works for a handful of major lines and can
