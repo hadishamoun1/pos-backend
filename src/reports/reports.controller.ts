@@ -46,6 +46,24 @@ export class ReportsController {
     });
   }
 
+  // Purchase Invoice Report: invoices by Recieved Date, with their charges
+  // (مصروف) and items.
+  @Get('purchase-invoices')
+  @RequirePerms('reports.purchaseInvoices')
+  async getPurchaseInvoiceReport(@Query() q: any) {
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const isYmd = (s: any) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+    return this.reportsService.getPurchaseInvoiceReport({
+      from: isYmd(q.from) ? q.from : `${now.getFullYear()}-01-01`,
+      to: isYmd(q.to) ? q.to : today,
+      status: q.status === 'all' ? 'all' : 'Recieved',
+      type: typeof q.type === 'string' ? q.type : 'all',
+      supplier: typeof q.supplier === 'string' ? q.supplier : undefined,
+      invoiceNumber: typeof q.invoiceNumber === 'string' ? q.invoiceNumber : undefined,
+    });
+  }
+
   // NEW: Standard (flat per-account, hierarchical order, parent info)
   @Get('trial-balance/standard')
   @RequirePerms('reports.view')

@@ -10,6 +10,7 @@ import { Customer } from '../entities/customer.entity';
 import { Supplier } from '../entities/supplier.entity';
 import { CompanyService } from '../company/company.service';
 import { buildLossReport } from './loss-report';
+import { buildPurchaseInvoiceReport, PurchaseInvoiceReportParams } from './purchase-invoice-report';
 
 import { Invoice } from '../entities/invoice.entity';
 import { InvoiceItem } from '../entities/invoiceItem.entity';
@@ -19,6 +20,29 @@ import { Item } from '../entities/inventory/item.entity';
 
 // ✅ adjust path/name to your project
 
+// Trial balance "Invoice Type" filter, applied to journal voucher lines
+// (alias jv = journal voucher, d = its line):
+//   S        S lines + anything numbered S… — includes RVR invoices, which
+//            share the S26-… numbering
+//   S_ONLY   the same minus RVR journal vouchers
+//   RVR      RVR journal vouchers only: RVR invoices and their returns (RRVR)
+//   G        G lines + anything numbered G…
+//   ALL      everything
+export function trialBalanceTypeSql(invoiceType?: string | null): string {
+  switch (invoiceType) {
+    case 'S':
+      return "(jv.jvType = 'S' OR d.docNbr LIKE 'S%')";
+    case 'S_ONLY':
+      return "((jv.jvType = 'S' OR d.docNbr LIKE 'S%') AND COALESCE(jv.jvType, '') <> 'RVR')";
+    case 'RVR':
+      return "(jv.jvType = 'RVR')";
+    case 'G':
+      return "(jv.jvType = 'G' OR d.docNbr LIKE 'G%')";
+    default:
+      return '1=1';
+  }
+}
+
 
 type TrialBalanceParams = {
   from?: string | null;
@@ -26,7 +50,7 @@ type TrialBalanceParams = {
   /** “level = N” => start displaying from codes whose DIGIT length = N, then descend by prefixes */
   level?: number;
   currency?: 'USD' | 'LL' | 'EURO' | 'BASE';
-  invoiceType?: 'ALL' | 'S' | 'G';
+  invoiceType?: 'ALL' | 'S' | 'S_ONLY' | 'RVR' | 'G';
   mainFrom?: string | null;
   mainTo?: string | null;
   subFrom?: string | null;
@@ -116,6 +140,11 @@ export class ReportsService {
   // Loss Report (trash + breakage valued at OFR cost on the day) — see loss-report.ts
   getLossReport(params: { from: string; to: string; category?: string }) {
     return buildLossReport(this.dataSource, params);
+  }
+
+  // Purchase Invoice Report (invoices + their charges and items) — see purchase-invoice-report.ts
+  getPurchaseInvoiceReport(params: PurchaseInvoiceReportParams) {
+    return buildPurchaseInvoiceReport(this.dataSource, params);
   }
 
   /* ===== small helpers ===== */
@@ -386,11 +415,7 @@ export class ReportsService {
 
     // 3) Invoice-type filter
     const applyTypeFilter = (qb: ReturnType<typeof this.jvdRepo.createQueryBuilder>) => {
-      if (invoiceType === 'S') {
-        qb.andWhere('(jv.jvType = :tS OR d.docNbr LIKE :sPrefix)', { tS: 'S', sPrefix: 'S%' });
-      } else if (invoiceType === 'G') {
-        qb.andWhere('(jv.jvType = :tG OR d.docNbr LIKE :gPrefix)', { tG: 'G', gPrefix: 'G%' });
-      }
+      qb.andWhere(trialBalanceTypeSql(invoiceType));
       return qb;
     };
 
@@ -662,12 +687,7 @@ async getTrialBalanceStandard(params: TrialBalanceParams) {
   const { drCol, crCol } = this.getBaseCols(currency);
 
   // 5) Invoice type predicate
-  const invoiceTypeSql =
-    invoiceType === 'S'
-      ? "(jv.jvType = 'S' OR d.docNbr LIKE 'S%')"
-      : invoiceType === 'G'
-        ? "(jv.jvType = 'G' OR d.docNbr LIKE 'G%')"
-        : '1=1';
+  const invoiceTypeSql = trialBalanceTypeSql(invoiceType);
 
   // 6) Aggregate by accountId (classic TB)
   const qb = this.jvdRepo
@@ -1011,12 +1031,7 @@ async getTrialBalanceCurrencies(params: TrialBalanceParams) {
   }
 
   // 2) Invoice type predicate (kept behavior: S = S or docNbr S%, G = G or docNbr G%)
-  const invoiceTypeSql =
-    invoiceType === 'S'
-      ? "(jv.jvType = 'S' OR d.docNbr LIKE 'S%')"
-      : invoiceType === 'G'
-      ? "(jv.jvType = 'G' OR d.docNbr LIKE 'G%')"
-      : '1=1';
+  const invoiceTypeSql = trialBalanceTypeSql(invoiceType);
 
   // 3) Single aggregated query (opening + period, USD + LL) — FAST
   // Notes:
