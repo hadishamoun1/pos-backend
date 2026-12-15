@@ -51,6 +51,16 @@ export const MANUAL_SHIPPED_PERM = 'purchases.manualShipped';
 export const MANUAL_RECEIVED_PERM = 'purchases.manualReceived';
 import { AccountingResolverService } from '../accountRoleMap/accounting-resolver.service';
 import { computeDiff } from '../common/compute-diff';
+import {
+  ChargeTotals,
+  ZERO_TOTALS,
+  addTotals,
+  chargeTotalsFromRows,
+  computeItemCosts,
+  itemsTotal,
+  offerTotal,
+  shareOf,
+} from './charge-group';
 
 
 export type Chain = 'OFR' | 'VM';
@@ -1933,11 +1943,78 @@ private async createOrRebuildJVForPurchaseInvoice(
   items: PurchaseInvoiceItem[],
   unitPriceRows: any[] | undefined,
 ) {
+  // Shared charges group: a member posts inside its owner's JV once the owner
+  // is Recieved (the owner's rebuild, below, picks it up); until then it keeps
+  // its own JV.
+  const ownerId = Number((invoice as any).chargeGroupOwnerId) || null;
+  if (ownerId) {
+    const owner = await this.invoiceRepo.findOne({ where: { id: ownerId } as any });
+    if ((owner as any)?.status === 'Recieved') return;
+  }
+
+  const own = await this.buildPurchaseJvParts(invoice, items, unitPriceRows);
+  if (!own) return;
+  const parts = [own];
+
+  // Owner: the same JV also carries each Recieved member's purchase (and its
+  // own charges) — nothing split, every amount posted as on its invoice.
+  if (!ownerId) {
+    const members = await this.invoiceRepo.find({
+      where: { chargeGroupOwnerId: (invoice as any).id } as any,
+      relations: ['items'],
+      order: { id: 'ASC' } as any,
+    });
+    for (const m of members) {
+      if ((m as any).status !== 'Recieved') continue;
+      const rows = await this.rowRepo.find({ where: { invoiceId: (m as any).id } as any });
+      const p = await this.buildPurchaseJvParts(m as any, ((m as any).items ?? []) as any, rows as any);
+      if (p) parts.push(p);
+    }
+  }
+
+  const sum = (k: string) => parts.reduce((s, p) => s + Number((p.totals as any)[k] || 0), 0);
+  const jv = this.journalVoucherRepo.create({
+    jvNumber: own.jvNumber,
+    purchaseInvoiceId: (invoice as any).id,
+    date: (invoice as any).jvDate,
+    jvType: own.jvType,
+
+    totalDr: sum('hdrDr'),
+    totalDrUSD: sum('hdrDrUSD'),
+    totalDrLL: sum('hdrDrLL'),
+    totalDrOFR: sum('hdrDrOFR'),
+    totalDrUSDOFR: sum('hdrDrUSDOFR'),
+    totalDrLLOFR: sum('hdrDrLLOFR'),
+
+    totalCr: sum('hdrCr'),
+    totalCrUSD: sum('hdrCrUSD'),
+    totalCrLL: sum('hdrCrLL'),
+    totalCrOFR: sum('hdrCrOFR'),
+    totalCrUSDOFR: sum('hdrCrUSDOFR'),
+    totalCrLLOFR: sum('hdrCrLLOFR'),
+
+    exchangeRateAcc: null,
+    exchangeRateUSD: null,
+
+    details: parts.flatMap((p) => p.lines),
+  } as any);
+
+  await this.journalVoucherRepo.save(jv);
+}
+
+// One invoice's JV lines (purchase DR/CR + one DR per charge row + grouped
+// charge CRs), all with docNbr = that invoice's number, plus the header
+// totals. Null when the invoice doesn't post (not Recieved / other type).
+private async buildPurchaseJvParts(
+  invoice: PurchaseInvoice,
+  items: PurchaseInvoiceItem[],
+  unitPriceRows: any[] | undefined,
+): Promise<{ jvNumber: string; jvType: string; lines: JournalVoucherDetail[]; totals: Record<string, number> } | null> {
   if (
     (invoice as any).status !== 'Recieved' ||
     !['G', 'S', 'SR', 'PR'].includes((invoice as any).type as any)
   ) {
-    return;
+    return null;
   }
 
   const isPR = (invoice as any).type === 'PR';
@@ -2231,33 +2308,269 @@ const creditLine = this.journalVoucherDetailRepo.create(
     }
   }
 
-  const jv = this.journalVoucherRepo.create({
+  return {
     jvNumber,
-    purchaseInvoiceId: (invoice as any).id,
-    date: (invoice as any).jvDate,
     jvType: isPR ? 'PR' : (invoice as any).type,
+    lines: [debitLine, creditLine, ...extraJVDetails],
+    totals: {
+      hdrDr, hdrDrUSD, hdrDrLL, hdrDrOFR, hdrDrUSDOFR, hdrDrLLOFR,
+      hdrCr, hdrCrUSD, hdrCrLL, hdrCrOFR, hdrCrUSDOFR, hdrCrLLOFR,
+    },
+  };
+}
 
-    totalDr: hdrDr,
-    totalDrUSD: hdrDrUSD,
-    totalDrLL: hdrDrLL,
-    totalDrOFR: hdrDrOFR,
-    totalDrUSDOFR: hdrDrUSDOFR,
-    totalDrLLOFR: hdrDrLLOFR,
+// ────────────────────────────────────────────────────────────
+// Shared charges (مصروف) group — see charge-group.ts for the cost side.
+// The owner holds the charges (full amounts, posted once in its JV); for
+// item COST, its add-to-cost and shipping charges are split across the
+// owner and its members by items total.
+// ────────────────────────────────────────────────────────────
 
-    totalCr: hdrCr,
-    totalCrUSD: hdrCrUSD,
-    totalCrLL: hdrCrLL,
-    totalCrOFR: hdrCrOFR,
-    totalCrUSDOFR: hdrCrUSDOFR,
-    totalCrLLOFR: hdrCrLLOFR,
+// Who's in the group this invoice belongs to, each one's share, and the
+// group's charge totals. role null = not in a group.
+async getChargeGroup(invoiceId: number) {
+  const inv = await this.invoiceRepo.findOne({ where: { id: invoiceId } as any });
+  if (!inv) throw new NotFoundException(`PurchaseInvoice ${invoiceId} not found`);
 
-    exchangeRateAcc: null,
-    exchangeRateUSD: null,
+  const ownerId = Number((inv as any).chargeGroupOwnerId) || (inv as any).id;
+  const owner = await this.invoiceRepo.findOne({
+    where: { id: ownerId } as any,
+    relations: ['items', 'supplier'],
+  });
+  const members = await this.invoiceRepo.find({
+    where: { chargeGroupOwnerId: ownerId } as any,
+    relations: ['items', 'supplier'],
+    order: { id: 'ASC' } as any,
+  });
+  if (!owner || (!members.length && !(inv as any).chargeGroupOwnerId)) {
+    return { role: null, invoiceId, owner: null, participants: [], groupTotals: ZERO_TOTALS };
+  }
 
-    details: [debitLine, creditLine, ...extraJVDetails],
-  } as any);
+  const groupRows = await this.rowRepo.find({ where: { invoiceId: ownerId } as any });
+  const group = chargeTotalsFromRows(groupRows as any);
+  const all = [owner, ...members];
+  const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
+  const gO = all.reduce((s, p) => s + offerTotal((p as any).items ?? []), 0);
+  const number = (p: any) => p.invoiceNumber || p.orderNumber || p.proformaNumber || `#${p.id}`;
 
-  await this.journalVoucherRepo.save(jv);
+  return {
+    role: (inv as any).id === ownerId ? 'owner' : 'member',
+    invoiceId,
+    owner: { id: ownerId, number: number(owner), status: (owner as any).status },
+    groupTotals: group,
+    // The owner's charge rows (full amounts), for members to see their share
+    // of each one.
+    groupRows: (groupRows as any[]).map((r) => ({
+      chargeName: r.chargeName,
+      value: Number(r.value || 0),
+      valueOFR: Number(r.valueOFR || 0),
+      currency: r.currency,
+      addToItemCost: !!Number(r.addToItemCost),
+      shipping: !!Number(r.shipping),
+    })),
+    groupItemsTotal: gN,
+    groupOfferTotal: gO,
+    participants: all.map((p: any) => {
+      const wN = itemsTotal(p.items ?? []);
+      const wO = offerTotal(p.items ?? []);
+      return {
+        id: p.id,
+        number: number(p),
+        isOwner: p.id === ownerId,
+        supplierName: p.supplier?.supplierName ?? null,
+        status: p.status,
+        type: p.type,
+        itemsTotal: wN,
+        offerTotal: wO,
+        pct: gN > 0 ? wN / gN : 0,
+        pctOFR: gO > 0 ? wO / gO : 0,
+        share: shareOf(group, wN, gN, wO, gO),
+      };
+    }),
+  };
+}
+
+// Invoices that can be added to `ownerId`'s group (search by number/supplier).
+async searchChargeGroupCandidates(ownerId: number, q?: string) {
+  const qb = this.invoiceRepo
+    .createQueryBuilder('inv')
+    .leftJoin('inv.supplier', 's')
+    .select([
+      'inv.id AS id', 'inv.invoiceNumber AS invoiceNumber', 'inv.orderNumber AS orderNumber',
+      'inv.proformaNumber AS proformaNumber', 'inv.status AS status', 'inv.type AS type',
+      'inv.chargeGroupOwnerId AS chargeGroupOwnerId', 's.supplierName AS supplierName',
+    ])
+    .addSelect('COALESCE(inv.poDate, inv.date)', 'date')
+    .addSelect(
+      '(SELECT COUNT(*) FROM purchase_invoices m WHERE m.chargeGroupOwnerId = inv.id)',
+      'memberCount',
+    )
+    .addSelect('(SELECT COALESCE(SUM(pii.totalAmount), 0) FROM purchase_invoice_items pii WHERE pii.invoiceId = inv.id)', 'itemsTotal')
+    .addSelect('(SELECT COALESCE(SUM(pii.totalOFR), 0) FROM purchase_invoice_items pii WHERE pii.invoiceId = inv.id)', 'offerTotal')
+    .where('inv.id <> :ownerId', { ownerId })
+    .andWhere(`inv.status <> 'Proforma'`)
+    .andWhere(`inv.type <> 'PR'`)
+    .orderBy('COALESCE(inv.poDate, inv.date)', 'DESC')
+    .addOrderBy('inv.id', 'DESC')
+    .limit(30);
+  if (q?.trim()) {
+    const like = `%${q.trim()}%`;
+    qb.andWhere(
+      `(inv.invoiceNumber LIKE :like OR inv.orderNumber LIKE :like OR inv.supplierInvoiceNumber LIKE :like
+        OR s.supplierName LIKE :like)`,
+      { like },
+    );
+  }
+  const rows = await qb.getRawMany();
+  return rows.map((r: any) => {
+    const otherOwner = r.chargeGroupOwnerId && Number(r.chargeGroupOwnerId) !== ownerId;
+    return {
+      id: Number(r.id),
+      number: r.invoiceNumber || r.orderNumber || r.proformaNumber || `#${r.id}`,
+      supplierName: r.supplierName,
+      status: r.status,
+      type: r.type,
+      date: r.date,
+      itemsTotal: Number(r.itemsTotal || 0),
+      offerTotal: Number(r.offerTotal || 0),
+      // Why it can't be added (one group per invoice)
+      blockedReason: otherOwner
+        ? 'Already shares charges with another invoice'
+        : Number(r.memberCount) > 0
+        ? 'Holds shared charges of its own'
+        : null,
+    };
+  });
+}
+
+// Sets which invoices share `ownerId`'s charges, then re-splits the costs
+// and rebuilds the JVs of everything affected.
+async setChargeGroupMembers(ownerId: number, memberIds: number[]) {
+  const owner = await this.invoiceRepo.findOne({ where: { id: ownerId } as any });
+  if (!owner) throw new NotFoundException(`PurchaseInvoice ${ownerId} not found`);
+  if ((owner as any).chargeGroupOwnerId) {
+    throw new BadRequestException(
+      'This invoice already uses the shared charges of another invoice, so it cannot share its own.',
+    );
+  }
+  if ((owner as any).type === 'PR') {
+    throw new BadRequestException('Purchase returns cannot share charges.');
+  }
+
+  const ids = Array.from(new Set((memberIds || []).map(Number))).filter((x) => x > 0 && x !== ownerId);
+  const wanted = ids.length ? await this.invoiceRepo.find({ where: { id: In(ids) } as any }) : [];
+  if (wanted.length !== ids.length) throw new BadRequestException('One or more invoices could not be found.');
+
+  const num = (p: any) => p.invoiceNumber || p.orderNumber || p.proformaNumber || `#${p.id}`;
+  for (const m of wanted as any[]) {
+    if (m.status === 'Proforma') throw new BadRequestException(`${num(m)} is a proforma — only orders and invoices can share charges.`);
+    if (m.type === 'PR') throw new BadRequestException(`${num(m)} is a purchase return — returns cannot share charges.`);
+    if (m.chargeGroupOwnerId && Number(m.chargeGroupOwnerId) !== ownerId) {
+      throw new BadRequestException(`${num(m)} already shares the charges of another invoice.`);
+    }
+    const ownMembers = await this.invoiceRepo.count({ where: { chargeGroupOwnerId: m.id } as any });
+    if (ownMembers > 0) throw new BadRequestException(`${num(m)} holds shared charges of its own.`);
+  }
+
+  const previous = await this.invoiceRepo.find({ where: { chargeGroupOwnerId: ownerId } as any });
+  const released = previous.map((p: any) => Number(p.id)).filter((id) => !ids.includes(id));
+
+  if (released.length) await this.invoiceRepo.update({ id: In(released) } as any, { chargeGroupOwnerId: null } as any);
+  if (ids.length) await this.invoiceRepo.update({ id: In(ids) } as any, { chargeGroupOwnerId: ownerId } as any);
+
+  await this.refreshChargeGroup(ownerId, released);
+  return this.getChargeGroup(ownerId);
+}
+
+// After an invoice is saved: if it's in a group, re-split the group.
+private async syncChargeGroupAfterSave(invoiceId: number) {
+  const inv = await this.invoiceRepo.findOne({ where: { id: invoiceId } as any });
+  if (!inv) return;
+  let ownerId = Number((inv as any).chargeGroupOwnerId) || null;
+  if (!ownerId) {
+    const members = await this.invoiceRepo.count({ where: { chargeGroupOwnerId: invoiceId } as any });
+    if (members > 0) ownerId = invoiceId;
+  }
+  if (ownerId) await this.refreshChargeGroup(ownerId);
+}
+
+// Re-split the owner's charges over the group, rewrite each Recieved
+// invoice's item CFR / final cost (+ their inventory movements and average
+// cost), and rebuild the JVs: the owner's (carrying the members) and, for
+// `released` invoices that just left the group, their own again.
+private async refreshChargeGroup(ownerId: number, released: number[] = []) {
+  const owner = await this.invoiceRepo.findOne({ where: { id: ownerId } as any, relations: ['items'] });
+  const members = owner
+    ? await this.invoiceRepo.find({ where: { chargeGroupOwnerId: ownerId } as any, relations: ['items'] })
+    : [];
+  const releasedInvs = released.length
+    ? await this.invoiceRepo.find({ where: { id: In(released) } as any, relations: ['items'] })
+    : [];
+
+  const rowsOf = async (id: number) => this.rowRepo.find({ where: { invoiceId: id } as any });
+
+  // 1) Costs
+  if (owner) {
+    const groupRows = await rowsOf(ownerId);
+    const group = chargeTotalsFromRows(groupRows as any);
+    const all = [owner, ...members];
+    const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
+    const gO = all.reduce((s, p) => s + offerTotal((p as any).items ?? []), 0);
+
+    for (const p of all as any[]) {
+      if (p.status !== 'Recieved') continue;
+      const isOwner = p.id === ownerId;
+      // Owner: all its rows are the group's; a member adds its own rows.
+      const own = isOwner ? ZERO_TOTALS : chargeTotalsFromRows((await rowsOf(p.id)) as any);
+      const share = members.length
+        ? shareOf(group, itemsTotal(p.items ?? []), gN, offerTotal(p.items ?? []), gO)
+        : isOwner
+        ? group
+        : ZERO_TOTALS;
+      await this.applyItemCosts(p, addTotals(own, share));
+    }
+  }
+  for (const r of releasedInvs as any[]) {
+    if (r.status !== 'Recieved') continue;
+    await this.applyItemCosts(r, chargeTotalsFromRows((await rowsOf(r.id)) as any));
+  }
+
+  // 2) JVs — delete, then rebuild (a member inside a Recieved owner is
+  //    skipped by createOrRebuildJVForPurchaseInvoice and posted in the owner's).
+  const everyone = [...(owner ? [owner] : []), ...members, ...releasedInvs] as any[];
+  const jvs = await this.journalVoucherRepo.find({
+    where: { purchaseInvoiceId: In(everyone.map((p) => p.id)) } as any,
+  });
+  if (jvs.length) {
+    const jvIds = jvs.map((j: any) => Number(j.id));
+    await this.journalVoucherDetailRepo.delete({ journalVoucherId: In(jvIds) } as any);
+    await this.journalVoucherRepo.delete({ id: In(jvIds) } as any);
+  }
+  for (const p of everyone) {
+    if (p.status !== 'Recieved') continue;
+    const fresh = await this.invoiceRepo.findOne({ where: { id: p.id } as any, relations: ['items'] });
+    if (!fresh) continue;
+    await this.createOrRebuildJVForPurchaseInvoice(fresh as any, ((fresh as any).items ?? []) as any, (await rowsOf(p.id)) as any);
+  }
+}
+
+// Writes CFR / final cost on a Recieved invoice's items from the given charge
+// totals (same formulas as the purchase page), then the inventory movements'
+// cost and the average cost, as a normal save does.
+private async applyItemCosts(invoice: any, totals: ChargeTotals) {
+  const items = (invoice.items ?? []) as any[];
+  const costs = computeItemCosts(invoice, items, totals);
+  if (!costs || !items.length) return;
+  for (const it of items) {
+    const c = costs.get(Number(it.id));
+    if (!c) continue;
+    await this.itemRepo.update(it.id, c as any);
+    await this.inventoryTxRepo.update(
+      { purchaseInvoiceItemId: it.id } as any,
+      { finalcost: c.finalCost, finalcostofr: c.finalOFR } as any,
+    );
+  }
+  await this.computeAndWriteCostsForInvoice(invoice.id);
 }
 
 
@@ -3039,6 +3352,10 @@ async update(id: number, data: Partial<PurchaseInvoice>) {
   // ✅ compute averages ONLY for this invoice (no chain recompute)
   await this.computeAndWriteCostsForInvoice((savedInvoice as any).id);
 
+  // Shared charges group: re-split the group's charges (this invoice's
+  // amount or charges may have changed) and rebuild the owner's JV.
+  await this.syncChargeGroupAfterSave((savedInvoice as any).id);
+
   const _changes = computeDiff(oldSnapshot, savedInvoice as any, PI_FIELDS);
   return Object.keys(_changes).length
     ? Object.assign(savedInvoice as any, { _changes })
@@ -3337,9 +3654,18 @@ async getJournalVouchersForInvoice(purchaseInvoiceId: number) {
     );
   }
 
+  // A shared-charges member posts inside its owner's JV (once the owner is
+  // Recieved) — show that one.
+  let jvInvoiceId = purchaseInvoiceId;
+  const groupOwnerId = Number((invoice as any).chargeGroupOwnerId) || null;
+  if (groupOwnerId) {
+    const owner = await this.invoiceRepo.findOne({ where: { id: groupOwnerId } as any });
+    if ((owner as any)?.status === 'Recieved') jvInvoiceId = groupOwnerId;
+  }
+
   // Get all journal vouchers for this purchase invoice with their details
   const journalVouchers = await this.journalVoucherRepo.find({
-    where: { purchaseInvoiceId } as any,
+    where: { purchaseInvoiceId: jvInvoiceId } as any,
     relations: [
       'details',
       'details.account',

@@ -91,10 +91,15 @@ export async function buildPurchaseInvoiceReport(ds: DataSource, p: PurchaseInvo
     ids,
   );
 
-  // Shared charges split across several invoices — this invoice's share.
+  // Shared charges split across several invoices. Each invoice's share is
+  // already one of its charge rows above (createSharedCharge writes it as a
+  // normal row), so these only MARK that row as shared — never add to it.
+  // The link (unitPriceRowId) is lost once the invoice is edited and saved
+  // (its charge rows are recreated), so fall back to matching the amount.
   const sharedRows: any[] = await ds.query(
-    `SELECT al.id, al.purchaseInvoiceId AS invoiceId, al.allocatedAmount,
-            sc.description, sc.currency
+    `SELECT al.id, al.purchaseInvoiceId AS invoiceId, al.allocatedAmount, al.unitPriceRowId,
+            sc.description, sc.currency, sc.totalAmount,
+            (SELECT COUNT(*) FROM shared_charge_allocations a2 WHERE a2.sharedChargeId = sc.id) AS splitCount
        FROM shared_charge_allocations al
        JOIN shared_charges sc ON sc.id = al.sharedChargeId
       WHERE al.purchaseInvoiceId IN (${marks(ids)})
@@ -140,25 +145,17 @@ export async function buildPurchaseInvoiceReport(ds: DataSource, p: PurchaseInvo
     addToItemCost: !!Number(r.addToItemCost),
     shipping: !!Number(r.shipping),
     taxInvoiceNb: r.invoiceNbTax || null,
+    sharedInfo: null as string | null,
   }));
   for (const r of sharedRows) {
-    const k = Number(r.invoiceId);
-    if (!charges.has(k)) charges.set(k, []);
-    charges.get(k)!.push({
-      id: -Number(r.id),
-      shared: true,
-      chargeName: r.description || 'Shared charge',
-      chargeType: 'shared',
-      paidTo: null,
-      value: num(r.allocatedAmount),
-      valueOFR: 0,
-      currency: r.currency || null,
-      exchangeRate: 0,
-      exchangeRateOFR: 0,
-      addToItemCost: true,
-      shipping: false,
-      taxInvoiceNb: null,
-    });
+    const list = charges.get(Number(r.invoiceId)) || [];
+    const amt = num(r.allocatedAmount);
+    const row =
+      list.find((c) => !c.shared && r.unitPriceRowId != null && c.id === Number(r.unitPriceRowId)) ||
+      list.find((c) => !c.shared && Math.abs(c.value - amt) < 0.005 && (c.currency || 'USD') === (r.currency || 'USD'));
+    if (!row) continue; // that share's row was removed from the invoice
+    row.shared = true;
+    row.sharedInfo = `${r.description || 'Shared charge'}: share of ${num(r.totalAmount).toLocaleString('en-US')} ${r.currency || ''} split across ${Number(r.splitCount)} invoices`;
   }
 
   const invType = new Map(invoices.map((r) => [Number(r.id), r.type]));

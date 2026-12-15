@@ -212,6 +212,29 @@ export class PurchaseInvoiceController {
     return this.service.getSharedChargesForInvoice(id);
   }
 
+  // Shared charges (مصروف) group: the invoice whose charges are split (for
+  // item cost) across it and the invoices that share them.
+  @Get(':id/charge-group')
+  @RequirePerms('purchases.view')
+  async getChargeGroup(@Param('id', ParseIntPipe) id: number) {
+    return this.service.getChargeGroup(id);
+  }
+
+  @Get(':id/charge-group/candidates')
+  @RequirePerms('purchases.view')
+  async searchChargeGroupCandidates(@Param('id', ParseIntPipe) id: number, @Query('q') q?: string) {
+    return this.service.searchChargeGroupCandidates(id, q);
+  }
+
+  @Put(':id/charge-group')
+  @RequirePerms('purchases.update')
+  async setChargeGroupMembers(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { memberIds: number[] },
+  ) {
+    return this.service.setChargeGroupMembers(id, body?.memberIds ?? []);
+  }
+
   @Get(':id')
   @RequirePerms('purchases.view')
   getOne(@Param('id') id: string) {

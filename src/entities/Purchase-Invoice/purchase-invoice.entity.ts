@@ -50,6 +50,15 @@ export class PurchaseInvoice {
   @Column({ type: 'int', nullable: true })
   sourceProformaId: number | null;
 
+  // Shared charges (مصروف) group: set on an invoice whose charges come from
+  // another invoice — the "owner", where they were entered. The owner's
+  // add-to-cost and shipping charges are split across the owner and these
+  // invoices by items total, for item COST only; accounting posts them once,
+  // in full, in the owner's JV, which also carries each member's purchase
+  // lines. See PurchaseInvoiceService.refreshChargeGroup().
+  @Column({ type: 'int', nullable: true })
+  chargeGroupOwnerId: number | null;
+
   // Manually toggled by the user — nothing else derives this (not remaining
   // quantities, not linked orders' statuses). Purely "I'm done splitting
   // orders off this proforma", so the Proforma column's Completed filter
