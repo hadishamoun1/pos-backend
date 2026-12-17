@@ -75,12 +75,61 @@ export const addTotals = (a: ChargeTotals, b: ChargeTotals): ChargeTotals => ({
   chargesO: a.chargesO + b.chargesO,
 });
 
+// Container shipping split — same as the page's containerShipping.js.
+// Rows sharing one container carry the same containerGroup; the shipping
+// is split equally per container, except containers with a typed quotation
+// (shippingQuotation not null), which keep it — the rest is shared equally
+// by the others. A row's charge = its share of the container (quantity ÷
+// container quantity) × quotation × Nb of Cont. Returns item id → charge.
+export function containerShippingCharges(items: any[], totalShipping: number): Map<number, number> {
+  const groups = new Map<string, { rows: number[]; qty: number }>();
+  items.forEach((it, i) => {
+    const k = it?.containerGroup;
+    if (!k) return;
+    if (!groups.has(k)) groups.set(k, { rows: [], qty: 0 });
+    const g = groups.get(k)!;
+    g.rows.push(i);
+    g.qty += n(it.quantity);
+  });
+  const leadOf = (it: any, i: number) => {
+    const g = it?.containerGroup ? groups.get(it.containerGroup) : null;
+    return g && g.rows.length > 1 ? g.rows[0] : i;
+  };
+  const typedQuote = (v: any) => v !== null && v !== undefined && v !== '';
+
+  let typed = 0;
+  let autoContainers = 0;
+  items.forEach((it, i) => {
+    if (leadOf(it, i) !== i) return;
+    const containers = n(it.numberOfContainers) || 1;
+    if (typedQuote(it.shippingQuotation)) typed += n(it.shippingQuotation) * containers;
+    else autoContainers += containers;
+  });
+  const autoQuote = autoContainers > 0 ? Math.max(0, n(totalShipping) - typed) / autoContainers : 0;
+
+  const out = new Map<number, number>();
+  items.forEach((it, i) => {
+    const g = it?.containerGroup ? groups.get(it.containerGroup) : null;
+    const merged = !!(g && g.rows.length > 1);
+    const lead = merged ? items[g!.rows[0]] : it;
+    const quote = typedQuote(lead.shippingQuotation) ? n(lead.shippingQuotation) : autoQuote;
+    const containers = n(lead.numberOfContainers) || 1;
+    const pct = merged ? (g!.qty > 0 ? n(it.quantity) / g!.qty : 0) : 1;
+    out.set(Number(it.id), Math.round(pct * quote * containers * 100) / 100);
+  });
+  return out;
+}
+
 // CFR / final cost for every item of a Recieved invoice, given the charge
 // totals that apply to it. Returns null for a type the page doesn't cost.
+//   useRowShipping — the invoice has a Shipping row in مصروف (its own, or its
+//   group's): each item's CFR then uses its own shipping % from its row
+//   shippingCharge, as on the page.
 export function computeItemCosts(
   invoice: { type: string; returnBaseType?: string | null },
   items: any[],
   t: ChargeTotals,
+  useRowShipping = false,
 ): Map<number, { cfr: number; finalCost: number; cfrOFR: number; finalOFR: number }> | null {
   const eff = invoice.type === 'PR' ? invoice.returnBaseType || 'S' : invoice.type;
   if (!['S', 'G', 'SR', 'RVR'].includes(eff)) return null;
@@ -88,16 +137,25 @@ export function computeItemCosts(
   const totN = itemsTotal(items);
   const totO = offerTotal(items);
 
-  const cfrN = (it: any) => (totN === 0 ? 0 : (t.shipN / totN + 1) * n(it.unitPrice));
+  // Container shipping on the item rows: each item's CFR uses its own
+  // shipping %   CFR = FOB × (1 + shippingCharge ÷ row total)
+  // and the rows' charges replace the مصروف shipping in the cost % base.
+  const rowShip = items.reduce((s, it) => s + n(it.shippingCharge), 0);
+  const usesRow = useRowShipping;
+  const rowPct = (it: any, base: any) => (n(base) > 0 ? n(it.shippingCharge) / n(base) : 0);
+
+  const cfrN = (it: any) =>
+    usesRow ? n(it.unitPrice) * (1 + rowPct(it, it.totalAmount)) : totN === 0 ? 0 : (t.shipN / totN + 1) * n(it.unitPrice);
   const pctN = () => {
-    const base = totN + t.shipN;
+    const base = totN + (usesRow ? rowShip : t.shipN);
     return base <= 0 ? 0 : t.chargesN / base;
   };
   const finalN = (it: any) => cfrN(it) * (1 + pctN());
 
-  const cfrO = (it: any) => (totO === 0 ? 0 : (t.shipO / totO + 1) * n(it.priceOFR));
+  const cfrO = (it: any) =>
+    usesRow ? n(it.priceOFR) * (1 + rowPct(it, it.totalOFR)) : totO === 0 ? 0 : (t.shipO / totO + 1) * n(it.priceOFR);
   const pctO = () => {
-    const base = totO + t.shipO;
+    const base = totO + (usesRow ? rowShip : t.shipO);
     return base <= 0 ? 0 : t.chargesO / base;
   };
   const finalO = (it: any) => cfrO(it) * (1 + pctO());

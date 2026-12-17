@@ -126,6 +126,16 @@ jvDate: Date | null;
   @Column({ type: 'decimal', precision: 30, scale: 2 })
   grandAmount: number;
 
+  // Amounts the JV posts for the purchase (Purchases DR / supplier CR),
+  // typed in the summary. Null = automatic: items total + VAT (normal) and
+  // offer total + VAT (OFR), as before. On an S invoice the OFR side follows
+  // the normal one unless it's typed too.
+  @Column({ type: 'decimal', precision: 30, scale: 2, nullable: true })
+  jvAmount: number | null;
+
+  @Column({ type: 'decimal', precision: 30, scale: 2, nullable: true })
+  jvAmountOFR: number | null;
+
   @Column({ type: 'decimal', precision: 10, scale: 2 })
   exchangeRate: number;
 

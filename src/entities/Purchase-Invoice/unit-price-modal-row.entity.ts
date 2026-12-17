@@ -56,6 +56,12 @@ export class UnitPriceModalRow {
   @Column({ type: 'tinyint', default: 0 })
   addToItemCost: boolean;
 
+  // Charge % shown in the مصروف table: this row's charge ÷ (invoice items
+  // total + shipping), as a percentage — the same base the final cost uses.
+  // Calculated on the purchase page and saved for reference.
+  @Column({ type: 'decimal', precision: 12, scale: 4, nullable: true })
+  chargePercent: number | null;
+
   @Column({ type: 'varchar', length: 255, default: null, nullable: true })
   invoiceNbTax: string;
 

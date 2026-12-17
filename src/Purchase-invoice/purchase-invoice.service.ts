@@ -57,6 +57,7 @@ import {
   addTotals,
   chargeTotalsFromRows,
   computeItemCosts,
+  containerShippingCharges,
   itemsTotal,
   offerTotal,
   shareOf,
@@ -2133,6 +2134,25 @@ private async buildPurchaseJvParts(
     hdrCrOFR += vatOFR;     hdrCrUSDOFR += vatOFR;     hdrCrLLOFR += vatOFRLL;
   }
 
+  // Amounts typed in the summary (JV Amount / JV Amount OFR) replace the
+  // purchase amount (items total + VAT) on their side. On S the OFR side
+  // follows the normal one unless typed too. Null = automatic.
+  const typedAmt = (v: any) => (v === null || v === undefined || v === '' ? null : Number(v));
+  const ovN = typedAmt((invoice as any).jvAmount);
+  const ovO = typedAmt((invoice as any).jvAmountOFR);
+  if (ovN != null && Number.isFinite(ovN) && effectiveType !== 'G') {
+    hdrDr = hdrDrUSD = hdrCr = hdrCrUSD = ovN;
+    hdrDrLL = hdrCrLL = ovN * rate;
+    if (effectiveType === 'S' && ovO == null) {
+      hdrDrOFR = hdrDrUSDOFR = hdrCrOFR = hdrCrUSDOFR = ovN;
+      hdrDrLLOFR = hdrCrLLOFR = ovN * rate;
+    }
+  }
+  if (ovO != null && Number.isFinite(ovO)) {
+    hdrDrOFR = hdrDrUSDOFR = hdrCrOFR = hdrCrUSDOFR = ovO;
+    hdrDrLLOFR = hdrCrLLOFR = ovO * rate;
+  }
+
   // For PR (purchase return): DR side is supplier (reduces payable), CR side is expense account
   const debitAccountId = isPR ? null : (expenseAcct as any).id;
   const debitSupplierId = isPR ? (invoice as any).supplierId : null;
@@ -2517,22 +2537,26 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
     const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
     const gO = all.reduce((s, p) => s + offerTotal((p as any).items ?? []), 0);
 
+    const groupHasShipping = (groupRows as any[]).some((r) => !!Number(r.shipping));
     for (const p of all as any[]) {
       if (p.status !== 'Recieved') continue;
       const isOwner = p.id === ownerId;
       // Owner: all its rows are the group's; a member adds its own rows.
-      const own = isOwner ? ZERO_TOTALS : chargeTotalsFromRows((await rowsOf(p.id)) as any);
+      const ownRows = isOwner ? [] : ((await rowsOf(p.id)) as any[]);
+      const own = isOwner ? ZERO_TOTALS : chargeTotalsFromRows(ownRows);
       const share = members.length
         ? shareOf(group, itemsTotal(p.items ?? []), gN, offerTotal(p.items ?? []), gO)
         : isOwner
         ? group
         : ZERO_TOTALS;
-      await this.applyItemCosts(p, addTotals(own, share));
+      const hasShippingRow = groupHasShipping || ownRows.some((r) => !!Number(r.shipping));
+      await this.applyItemCosts(p, addTotals(own, share), hasShippingRow);
     }
   }
   for (const r of releasedInvs as any[]) {
     if (r.status !== 'Recieved') continue;
-    await this.applyItemCosts(r, chargeTotalsFromRows((await rowsOf(r.id)) as any));
+    const rows = (await rowsOf(r.id)) as any[];
+    await this.applyItemCosts(r, chargeTotalsFromRows(rows), rows.some((x) => !!Number(x.shipping)));
   }
 
   // 2) JVs — delete, then rebuild (a member inside a Recieved owner is
@@ -2557,9 +2581,23 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
 // Writes CFR / final cost on a Recieved invoice's items from the given charge
 // totals (same formulas as the purchase page), then the inventory movements'
 // cost and the average cost, as a normal save does.
-private async applyItemCosts(invoice: any, totals: ChargeTotals) {
-  const items = (invoice.items ?? []) as any[];
-  const costs = computeItemCosts(invoice, items, totals);
+//   hasShippingRow — a Shipping row applies (own or the group's): the item
+//   rows' container shipping charges are redone from the current shipping
+//   (as the page does) and each item's CFR uses its own shipping %.
+private async applyItemCosts(invoice: any, totals: ChargeTotals, hasShippingRow = false) {
+  const items = ((invoice.items ?? []) as any[]).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  if (hasShippingRow && items.length) {
+    const eff = invoice.type === 'PR' ? invoice.returnBaseType || 'S' : invoice.type;
+    const charges = containerShippingCharges(items, eff === 'G' ? totals.shipO : totals.shipN);
+    for (const it of items) {
+      const ch = charges.get(Number(it.id)) ?? 0;
+      if (Math.abs(Number(it.shippingCharge || 0) - ch) > 0.004) {
+        await this.itemRepo.update(it.id, { shippingCharge: ch } as any);
+      }
+      it.shippingCharge = ch;
+    }
+  }
+  const costs = computeItemCosts(invoice, items, totals, hasShippingRow);
   if (!costs || !items.length) return;
   for (const it of items) {
     const c = costs.get(Number(it.id));
@@ -2897,6 +2935,7 @@ async create(data: Partial<PurchaseInvoice>) {
           currency: row.currency,
           valueExch: Number(row.valueExch ?? 0),
           valueExchOFR: Number(row.valueExchOFR ?? 0),
+          chargePercent: row.chargePercent != null && row.chargePercent !== "" ? Number(row.chargePercent) : null,
 
           addToItemCost: row.addToItemCost,
 invoiceNbTax: this.intOrNull(row.invoiceNbTax),
@@ -3333,6 +3372,7 @@ async update(id: number, data: Partial<PurchaseInvoice>) {
         currency: rest.currency,
         valueExch: Number(rest.valueExch ?? 0),
         valueExchOFR: Number(rest.valueExchOFR ?? 0),
+        chargePercent: rest.chargePercent != null && rest.chargePercent !== "" ? Number(rest.chargePercent) : null,
         addToItemCost: rest.addToItemCost,
         invoiceNbTax: this.intOrNull(row.invoiceNbTax),
         shipping: rest.shipping,

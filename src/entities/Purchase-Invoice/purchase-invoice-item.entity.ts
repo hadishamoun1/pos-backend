@@ -62,6 +62,23 @@ export class PurchaseInvoiceItem {
   @Column({ type: 'int', nullable: true })
   numberOfContainers: number;
 
+  // Container shipping (purchase items table). Rows sharing one container
+  // carry the same containerGroup key; each row's share of the container is
+  // its quantity ÷ the container's total, and
+  //   shippingCharge = share × shippingQuotation × numberOfContainers.
+  // Recorded only for now — not used in CFR / final cost.
+  @Column({ type: 'varchar', length: 40, nullable: true })
+  containerType: string | null;
+
+  @Column({ type: 'varchar', length: 40, nullable: true })
+  containerGroup: string | null;
+
+  @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
+  shippingQuotation: number | null;
+
+  @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
+  shippingCharge: number | null;
+
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true })
   cfr: number;
 
