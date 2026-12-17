@@ -68,6 +68,11 @@ export class UnitPriceModalRow {
   @Column({ type: 'tinyint', default: 0 })
   shipping: boolean;
 
+  // Shared charges group: on the OWNER invoice, a ticked row belongs to the
+  // owner only — it is not split over the members (100% on the owner's cost).
+  @Column({ type: 'tinyint', default: 0 })
+  notShared: boolean;
+
   // Existing fields you already use
   @Column({ name: 'supplierId', type: 'int', nullable: true })
   supplierId: number;

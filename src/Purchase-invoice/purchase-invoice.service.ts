@@ -2366,7 +2366,9 @@ async getChargeGroup(invoiceId: number) {
     return { role: null, invoiceId, owner: null, participants: [], groupTotals: ZERO_TOTALS };
   }
 
-  const groupRows = await this.rowRepo.find({ where: { invoiceId: ownerId } as any });
+  // Owner rows ticked "Not shared" stay on the owner and are not split.
+  const groupRows = ((await this.rowRepo.find({ where: { invoiceId: ownerId } as any })) as any[])
+    .filter((r) => !Number(r.notShared));
   const group = chargeTotalsFromRows(groupRows as any);
   const all = [owner, ...members];
   const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
@@ -2531,7 +2533,10 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
 
   // 1) Costs
   if (owner) {
-    const groupRows = await rowsOf(ownerId);
+    // Owner rows ticked "Not shared" are the owner's own (not split).
+    const ownerRows = (await rowsOf(ownerId)) as any[];
+    const groupRows = ownerRows.filter((r) => !Number(r.notShared));
+    const ownerOnlyRows = ownerRows.filter((r) => !!Number(r.notShared));
     const group = chargeTotalsFromRows(groupRows as any);
     const all = [owner, ...members];
     const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
@@ -2541,9 +2546,10 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
     for (const p of all as any[]) {
       if (p.status !== 'Recieved') continue;
       const isOwner = p.id === ownerId;
-      // Owner: all its rows are the group's; a member adds its own rows.
-      const ownRows = isOwner ? [] : ((await rowsOf(p.id)) as any[]);
-      const own = isOwner ? ZERO_TOTALS : chargeTotalsFromRows(ownRows);
+      // Owner: its shared rows are the group's, plus its "Not shared" rows in
+      // full; a member adds its own rows.
+      const ownRows = isOwner ? ownerOnlyRows : ((await rowsOf(p.id)) as any[]);
+      const own = chargeTotalsFromRows(ownRows);
       const share = members.length
         ? shareOf(group, itemsTotal(p.items ?? []), gN, offerTotal(p.items ?? []), gO)
         : isOwner
@@ -2942,6 +2948,7 @@ invoiceNbTax: this.intOrNull(row.invoiceNbTax),
           supplierId,
           accountId,
           shipping: row.shipping,
+          notShared: !!row.notShared,
 
           // ✅ NEW: SAVE RELATIONS (so FK persists even if taxAccountId property isn't declared)
           taxAccount: taxAccountId ? ({ id: taxAccountId } as any) : null,
@@ -3376,6 +3383,7 @@ async update(id: number, data: Partial<PurchaseInvoice>) {
         addToItemCost: rest.addToItemCost,
         invoiceNbTax: this.intOrNull(row.invoiceNbTax),
         shipping: rest.shipping,
+        notShared: !!rest.notShared,
 
         accountId,
         supplierId,
