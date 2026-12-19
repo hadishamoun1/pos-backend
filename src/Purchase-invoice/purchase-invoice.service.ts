@@ -61,6 +61,8 @@ import {
   itemsTotal,
   offerTotal,
   shareOf,
+  splitBase,
+  splitByOf,
 } from './charge-group';
 
 
@@ -2371,8 +2373,9 @@ async getChargeGroup(invoiceId: number) {
     .filter((r) => !Number(r.notShared));
   const group = chargeTotalsFromRows(groupRows as any);
   const all = [owner, ...members];
-  const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
-  const gO = all.reduce((s, p) => s + offerTotal((p as any).items ?? []), 0);
+  const splitBy = splitByOf(owner);
+  const gN = all.reduce((s, p) => s + splitBase(p, splitBy).n, 0);
+  const gO = all.reduce((s, p) => s + splitBase(p, splitBy).o, 0);
   const number = (p: any) => p.invoiceNumber || p.orderNumber || p.proformaNumber || `#${p.id}`;
 
   return {
@@ -2390,11 +2393,9 @@ async getChargeGroup(invoiceId: number) {
       addToItemCost: !!Number(r.addToItemCost),
       shipping: !!Number(r.shipping),
     })),
-    groupItemsTotal: gN,
-    groupOfferTotal: gO,
+    splitBy,
     participants: all.map((p: any) => {
-      const wN = itemsTotal(p.items ?? []);
-      const wO = offerTotal(p.items ?? []);
+      const { n: wN, o: wO } = splitBase(p, splitBy);
       return {
         id: p.id,
         number: number(p),
@@ -2402,8 +2403,9 @@ async getChargeGroup(invoiceId: number) {
         supplierName: p.supplier?.supplierName ?? null,
         status: p.status,
         type: p.type,
-        itemsTotal: wN,
-        offerTotal: wO,
+        itemsTotal: itemsTotal(p.items ?? []),
+        offerTotal: offerTotal(p.items ?? []),
+        weight: p.chargeGroupWeight == null ? null : Number(p.chargeGroupWeight),
         pct: gN > 0 ? wN / gN : 0,
         pctOFR: gO > 0 ? wO / gO : 0,
         share: shareOf(group, wN, gN, wO, gO),
@@ -2467,7 +2469,14 @@ async searchChargeGroupCandidates(ownerId: number, q?: string) {
 
 // Sets which invoices share `ownerId`'s charges, then re-splits the costs
 // and rebuilds the JVs of everything affected.
-async setChargeGroupMembers(ownerId: number, memberIds: number[]) {
+//   splitBy — 'amount' (items total) or 'weight' (tons typed per invoice, the
+//   owner included); left out = keep the saved choice.
+async setChargeGroupMembers(
+  ownerId: number,
+  memberIds: number[],
+  splitBy?: 'amount' | 'weight',
+  weights?: { id: number; weight: number | null }[],
+) {
   const owner = await this.invoiceRepo.findOne({ where: { id: ownerId } as any });
   if (!owner) throw new NotFoundException(`PurchaseInvoice ${ownerId} not found`);
   if ((owner as any).chargeGroupOwnerId) {
@@ -2494,11 +2503,39 @@ async setChargeGroupMembers(ownerId: number, memberIds: number[]) {
     if (ownMembers > 0) throw new BadRequestException(`${num(m)} holds shared charges of its own.`);
   }
 
+  // Weights: round as stored; by weight, every invoice needs one above 0.
+  const mode = splitBy === 'weight' || splitBy === 'amount' ? splitBy : splitByOf(owner);
+  const typedWeights = new Map<number, number | null>();
+  for (const x of weights ?? []) {
+    const id = Number(x?.id);
+    if (id !== ownerId && !ids.includes(id)) continue;
+    const blank = x.weight === null || x.weight === undefined || (x.weight as any) === '';
+    const val = blank ? null : Math.round(Number(x.weight) * 10000) / 10000;
+    if (val !== null && (!Number.isFinite(val) || val < 0)) {
+      throw new BadRequestException('Weights must be numbers, 0 or more.');
+    }
+    typedWeights.set(id, val);
+  }
+  if (ids.length && mode === 'weight') {
+    for (const p of [owner, ...wanted] as any[]) {
+      const id = Number(p.id);
+      const val = typedWeights.has(id) ? typedWeights.get(id) : Number(p.chargeGroupWeight);
+      if (!(Number(val) > 0)) throw new BadRequestException(`Enter the weight (tons) of ${num(p)}.`);
+    }
+  }
+
   const previous = await this.invoiceRepo.find({ where: { chargeGroupOwnerId: ownerId } as any });
   const released = previous.map((p: any) => Number(p.id)).filter((id) => !ids.includes(id));
 
-  if (released.length) await this.invoiceRepo.update({ id: In(released) } as any, { chargeGroupOwnerId: null } as any);
+  if (released.length) await this.invoiceRepo.update({ id: In(released) } as any, { chargeGroupOwnerId: null, chargeGroupWeight: null } as any);
   if (ids.length) await this.invoiceRepo.update({ id: In(ids) } as any, { chargeGroupOwnerId: ownerId } as any);
+  for (const [id, weight] of typedWeights) {
+    await this.invoiceRepo.update(id, { chargeGroupWeight: weight } as any);
+  }
+  await this.invoiceRepo.update(
+    ownerId,
+    (ids.length ? { chargeGroupSplitBy: mode } : { chargeGroupSplitBy: null, chargeGroupWeight: null }) as any,
+  );
 
   await this.refreshChargeGroup(ownerId, released);
   return this.getChargeGroup(ownerId);
@@ -2539,8 +2576,9 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
     const ownerOnlyRows = ownerRows.filter((r) => !!Number(r.notShared));
     const group = chargeTotalsFromRows(groupRows as any);
     const all = [owner, ...members];
-    const gN = all.reduce((s, p) => s + itemsTotal((p as any).items ?? []), 0);
-    const gO = all.reduce((s, p) => s + offerTotal((p as any).items ?? []), 0);
+    const splitBy = splitByOf(owner);
+    const gN = all.reduce((s, p) => s + splitBase(p, splitBy).n, 0);
+    const gO = all.reduce((s, p) => s + splitBase(p, splitBy).o, 0);
 
     const groupHasShipping = (groupRows as any[]).some((r) => !!Number(r.shipping));
     for (const p of all as any[]) {
@@ -2550,8 +2588,9 @@ private async refreshChargeGroup(ownerId: number, released: number[] = []) {
       // full; a member adds its own rows.
       const ownRows = isOwner ? ownerOnlyRows : ((await rowsOf(p.id)) as any[]);
       const own = chargeTotalsFromRows(ownRows);
+      const base = splitBase(p, splitBy);
       const share = members.length
-        ? shareOf(group, itemsTotal(p.items ?? []), gN, offerTotal(p.items ?? []), gO)
+        ? shareOf(group, base.n, gN, base.o, gO)
         : isOwner
         ? group
         : ZERO_TOTALS;

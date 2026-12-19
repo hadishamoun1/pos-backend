@@ -59,6 +59,16 @@ export class PurchaseInvoice {
   @Column({ type: 'int', nullable: true })
   chargeGroupOwnerId: number | null;
 
+  // On the group's OWNER: how the shared charges are split —
+  // 'weight' = by each invoice's chargeGroupWeight; null / 'amount' = by
+  // each invoice's items total.
+  @Column({ type: 'varchar', length: 10, nullable: true })
+  chargeGroupSplitBy: string | null;
+
+  // This invoice's weight in tons, typed by the user in the group panel.
+  @Column({ type: 'decimal', precision: 18, scale: 4, nullable: true })
+  chargeGroupWeight: number | null;
+
   // Manually toggled by the user — nothing else derives this (not remaining
   // quantities, not linked orders' statuses). Purely "I'm done splitting
   // orders off this proforma", so the Proforma column's Completed filter

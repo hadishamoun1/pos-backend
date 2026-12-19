@@ -230,9 +230,14 @@ export class PurchaseInvoiceController {
   @RequirePerms('purchases.update')
   async setChargeGroupMembers(
     @Param('id', ParseIntPipe) id: number,
-    @Body() body: { memberIds: number[] },
+    @Body()
+    body: {
+      memberIds: number[];
+      splitBy?: 'amount' | 'weight';
+      weights?: { id: number; weight: number | null }[];
+    },
   ) {
-    return this.service.setChargeGroupMembers(id, body?.memberIds ?? []);
+    return this.service.setChargeGroupMembers(id, body?.memberIds ?? [], body?.splitBy, body?.weights);
   }
 
   @Get(':id')

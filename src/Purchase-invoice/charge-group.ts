@@ -48,8 +48,22 @@ export function chargeTotalsFromRows(rows: any[] | undefined | null): ChargeTota
 export const itemsTotal = (items: any[]) => items.reduce((s, it) => s + n(it.totalAmount), 0);
 export const offerTotal = (items: any[]) => items.reduce((s, it) => s + n(it.totalOFR), 0);
 
+// What an invoice counts for in the split: its weight in tons (same for Value
+// and OFR charges) when the owner splits by weight, else its items / offer total.
+export type SplitBy = 'amount' | 'weight';
+export const splitByOf = (owner: any): SplitBy =>
+  owner?.chargeGroupSplitBy === 'weight' ? 'weight' : 'amount';
+export function splitBase(invoice: any, splitBy: SplitBy): { n: number; o: number } {
+  if (splitBy === 'weight') {
+    const w = n(invoice?.chargeGroupWeight);
+    return { n: w, o: w };
+  }
+  const items = invoice?.items ?? [];
+  return { n: itemsTotal(items), o: offerTotal(items) };
+}
+
 // This invoice's share of the group's charges.
-//   weightN / weightO        — this invoice's items total / offer total
+//   weightN / weightO        — this invoice's split base (see splitBase)
 //   groupWeightN / groupWeightO — the same, summed over the whole group
 export function shareOf(
   group: ChargeTotals,
